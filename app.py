@@ -22,6 +22,7 @@ import os
 import re
 import secrets
 import string
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -62,6 +63,11 @@ DEFAULT_SETTINGS = {
     "last_backup": None,
     "travel_mode": False,
     "travel_cats": ["Banking"],
+    "gs_url": "",
+    "gs_token": "",
+    "gs_auto": True,
+    "gs_overview": False,
+    "gs_plain": False,
 }
 
 THEMES = {
@@ -143,7 +149,8 @@ def derive_key(password: str, salt: bytes) -> bytes:
 def encrypt_db(db: dict, key: bytes, salt: bytes) -> str:
     nonce = os.urandom(12)
     ct = AESGCM(key).encrypt(nonce, json.dumps(db, ensure_ascii=False).encode("utf-8"), AAD)
-    return json.dumps({"v": 1, "kdf": "scrypt", "salt": b64e(salt), "nonce": b64e(nonce), "data": b64e(ct)})
+    return json.dumps({"v": 1, "kdf": "scrypt", "salt": b64e(salt), "nonce": b64e(nonce), "data": b64e(ct),
+                       "ts": datetime.now(timezone.utc).isoformat(timespec="microseconds")})
 
 
 def decrypt_db(text: str, password: str):
@@ -163,6 +170,11 @@ def persist():
     tmp = VAULT_FILE.with_suffix(".tmp")
     tmp.write_text(text, encoding="utf-8")
     tmp.replace(VAULT_FILE)
+    S.db_ts = blob_ts(text)
+    try:
+        queue_sync()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def new_db() -> dict:
@@ -753,6 +765,10 @@ def score_ring(score):
 def open_vault(db, key, salt):
     S.db, S.key, S.salt = migrate(db), key, salt
     S.fails = 0
+    try:
+        S.db_ts = blob_ts(VAULT_FILE.read_text(encoding="utf-8")) if VAULT_FILE.exists() else None
+    except OSError:
+        S.db_ts = None
     S.unlocked = True
     S.last_active = time.time()
 
@@ -766,7 +782,25 @@ def auth_screen():
     _, mid, _ = st.columns([1, 2, 1])
     with mid:
         with st.container(border=True):
+            block_create = False
             if not VAULT_FILE.exists():
+                if sheet_cfg():
+                    try:
+                        _pulled, _perr = pull_remote()
+                    except Exception as _ex:  # noqa: BLE001
+                        _pulled, _perr = False, str(_ex)
+                    if _pulled:
+                        S.just_restored = True
+                        st.rerun()
+                    if _perr:
+                        st.error(f"☁️ শীট থেকে ডেটা আনা যায়নি: {_perr}")
+                    _ri = remote_info_cached()
+                    if _ri and _ri.get("ok") and _ri.get("count", 0) > 0:
+                        st.warning("☁️ আপনার Google Sheet-এ আগের ভল্ট ব্যাকআপ পাওয়া গেছে! নতুন ভল্ট বানালে সেটি মুছে যাবে। আগে নিচের ‘Google Sheet থেকে রিস্টোর’ করুন।")
+                        block_create = not st.checkbox("আমি জানি — শীটের পুরোনো ব্যাকআপ মুছে নতুন ভল্ট বানাতে চাই", key="confirm_new_vault")
+                if not sheet_cfg():
+                    st.error("⚠️ Google Sheet সিঙ্ক চালু নেই! এই অবস্থায় ভল্ট শুধু এই সার্ভারের ফাইলে থাকবে — অ্যাপ রিস্টার্ট হলে মুছে যেতে পারে, "
+                             "আর অন্য ডিভাইসে দেখা যাবে না। আগে ‘Google Sheet থেকে রিস্টোর’ প্যানেলে URL ও টোকেন দিয়ে সংযুক্ত হোন, অথবা Secrets-এ বসান।")
                 st.subheader("✨ নতুন ভল্ট তৈরি করুন")
                 st.info("একটি শক্তিশালী মাস্টার পাসওয়ার্ড দিন। এটি ভুলে গেলে ডেটা ফিরে পাওয়ার কোনো উপায় নেই।")
                 with st.form("create_vault"):
@@ -774,7 +808,9 @@ def auth_screen():
                     p2 = st.text_input("আবার লিখুন", type="password")
                     ok = st.form_submit_button("🔒 ভল্ট তৈরি করুন")
                 if ok:
-                    if len(p1) < 8:
+                    if block_create:
+                        st.error("আগে শীট থেকে রিস্টোর করুন, অথবা উপরের টিকচিহ্ন দিয়ে নিশ্চিত করুন।")
+                    elif len(p1) < 8:
                         st.error("পাসওয়ার্ড কমপক্ষে 8 অক্ষরের হতে হবে।")
                     elif p1 != p2:
                         st.error("দুইটি পাসওয়ার্ড মেলেনি।")
@@ -786,12 +822,19 @@ def auth_screen():
                         st.rerun()
             else:
                 st.subheader("🔓 ভল্ট আনলক করুন")
+                if S.pop("just_restored", False):
+                    st.success("☁️ Google Sheet থেকে আপনার ভল্ট ফিরিয়ে আনা হয়েছে — মাস্টার পাসওয়ার্ড দিয়ে আনলক করুন।")
                 with st.form("unlock"):
                     pw = st.text_input("মাস্টার পাসওয়ার্ড", type="password")
                     ok = st.form_submit_button("🔓 আনলক")
                 if ok:
                     if S.fails:
                         time.sleep(min(S.fails, 5))
+                    if sheet_cfg():
+                        try:
+                            pull_remote(force=True)
+                        except Exception:  # noqa: BLE001
+                            st.caption("☁️ শীটে সংযোগ হয়নি, লোকাল ভল্ট ব্যবহার করা হচ্ছে।")
                     res = decrypt_db(VAULT_FILE.read_text(encoding="utf-8"), pw)
                     if res:
                         open_vault(*res)
@@ -804,6 +847,9 @@ def auth_screen():
 
             with st.expander("🆘 শেয়ার / ইমার্জেন্সি ফাইল খুলুন"):
                 shared_open_ui("auth")
+
+            with st.expander("☁️ Google Sheet থেকে রিস্টোর", expanded=(not VAULT_FILE.exists()) and bool(sheet_cfg())):
+                sheet_restore_panel("auth")
 
             with st.expander("📂 ব্যাকআপ ফাইল থেকে রিস্টোর"):
                 up = st.file_uploader("vault.dat ফাইল", type=["dat", "json"], key="restore_login")
@@ -841,7 +887,7 @@ def start_edit(eid):
 
 
 def duplicate_entry(eid):
-    e = dict(get_entry(eid))
+    e = json.loads(json.dumps(get_entry(eid)))
     ts = now()
     e.update(id=uuid.uuid4().hex[:10], title=e["title"] + " (কপি)", created=ts, updated=ts,
              pw_changed=ts, last_accessed=None, history=[], deleted_at=None)
@@ -901,12 +947,31 @@ def entry_card(e, reuse):
         st.markdown(chips, unsafe_allow_html=True)
         if e.get("url"):
             st.markdown(f'<div class="pb-muted">🌐 {esc(e["url"])}</div>', unsafe_allow_html=True)
+        meta = []
+        if e.get("email"):
+            meta.append(f"✉️ {esc(e['email'])}")
+        if e.get("mobile"):
+            meta.append(f"📞 {esc(e['mobile'])}")
+        if e.get("opened"):
+            meta.append(f"📅 খোলা: {esc(e['opened'])}")
+        if meta:
+            st.markdown('<div class="pb-muted">' + " • ".join(meta) + '</div>', unsafe_allow_html=True)
+        for c in e.get("custom", []):
+            if not c.get("secret") and c.get("value"):
+                st.markdown(f"**{esc(c.get('label'))}:** {esc(c.get('value'))}")
 
         if eid in S.revealed:
             rows = []
             if e.get("username"):
                 rows.append(("ইউজারনেম", e["username"]))
+            if e.get("email"):
+                rows.append(("ইমেইল", e["email"]))
+            if e.get("mobile"):
+                rows.append(("মোবাইল", e["mobile"]))
             rows.append(("পাসওয়ার্ড", e["password"]))
+            for c in e.get("custom", []):
+                if c.get("secret") and c.get("value"):
+                    rows.append((c["label"], c["value"]))
             secret_widget(rows, S.db["settings"]["clipboard_sec"], e.get("totp"))
             hist = e.get("history", [])
             if hist:
@@ -935,12 +1000,18 @@ def entry_card(e, reuse):
             with st.form(f"form_edit_{eid}"):
                 t = st.text_input("ওয়েবসাইট / অ্যাপের নাম", e["title"])
                 u = st.text_input("ওয়েবসাইট লিংক", e.get("url", ""))
-                un = st.text_input("ইউজারনেম / ইমেইল", e.get("username", ""))
+                un = st.text_input("ইউজারনেম / লগইন আইডি", e.get("username", ""))
+                em = st.text_input("ইমেইল / Gmail", e.get("email", ""))
+                mb = st.text_input("মোবাইল নম্বর", e.get("mobile", ""))
+                od = st.date_input("অ্যাকাউন্ট খোলার তারিখ", value=parse_date(e.get("opened")), min_value=date(1990, 1, 1),
+                                   max_value=datetime.now(TZ).date())
                 pw = st.text_input("পাসওয়ার্ড", e["password"], type="password")
                 cat = st.selectbox("ক্যাটাগরি", cats, index=cats.index(e["category"]) if e["category"] in cats else 0,
                                    format_func=lambda c: f"{cat_icon(c)} {c}")
                 tg = st.text_input("ট্যাগ (কমা দিয়ে আলাদা করুন)", ", ".join(e.get("tags", [])))
                 tp = st.text_input("2FA সিক্রেট কী (ঐচ্ছিক)", e.get("totp", ""), type="password")
+                cf = st.text_area("কাস্টম তথ্য (প্রতি লাইনে  নাম: মান — গোপন করতে লাইনের শুরুতে 🔒 দিন)",
+                                  custom_to_text(e.get("custom", [])), height=100)
                 nt = st.text_area("নোট", e.get("notes", ""))
                 c1, c2 = st.columns(2)
                 save = c1.form_submit_button("💾 সংরক্ষণ")
@@ -953,7 +1024,9 @@ def entry_card(e, reuse):
                         e.setdefault("history", []).append({"pw": e["password"], "at": now()})
                         e["pw_changed"] = now()
                     e.update(title=t.strip(), url=u.strip(), username=un.strip(), password=pw, category=cat,
-                             tags=parse_tags(tg), totp=tp.strip().replace(" ", ""), notes=nt.strip(), updated=now())
+                             tags=parse_tags(tg), totp=tp.strip().replace(" ", ""), notes=nt.strip(), updated=now(),
+                             email=em.strip(), mobile=mb.strip(), opened=od.isoformat() if od else "",
+                             custom=parse_custom(cf))
                     add_log("Updated", e["title"])
                     persist()
                     S.edit_id = None
@@ -1095,6 +1168,10 @@ def page_dashboard():
         lg = S.db["logins"][-1]
         st.error(f"🚨 এই লগইনের আগে {lg['failed_before']} টি ভুল মাস্টার পাসওয়ার্ড চেষ্টা হয়েছিল "
                  f"(সর্বশেষ: {fmt(lg['fail_times'][-1]) if lg.get('fail_times') else '—'})। আপনি না হলে মাস্টার পাসওয়ার্ড বদলান।")
+    if not sheet_cfg():
+        st.error("☁️ ক্লাউড সিঙ্ক চালু নেই — তাই অন্য ডিভাইসে (পিসি/মোবাইল) আপনার ডেটা দেখা যাবে না, আর সার্ভার রিস্টার্টে ডেটা মুছে যেতে পারে। "
+                 "সেটিংস → ☁️ Google Sheet এ গিয়ে একবার সেটআপ করুন।")
+        st.button("☁️ এখনই সেটআপ করুন", on_click=go, args=(PAGES[15],), key="qa_cloud")
     overdue = [r for d, r in upcoming_reminders(50) if d < 0]
     if overdue:
         st.warning(f"📅 {len(overdue)} টি রিমাইন্ডারের সময় পার হয়ে গেছে — রিমাইন্ডার মেনু দেখুন।")
@@ -1250,9 +1327,10 @@ def page_vault():
             continue
         if q:
             web = (e["title"] + " " + e.get("url", "")).lower()
-            usr = e.get("username", "").lower()
+            usr = (e.get("username", "") + " " + e.get("email", "") + " " + e.get("mobile", "")).lower()
             tg = " ".join(e.get("tags", [])).lower()
-            nt = e.get("notes", "").lower()
+            nt = (e.get("notes", "") + " " + " ".join(f"{c.get('label', '')} {c.get('value', '')}" for c in e.get("custom", [])
+                                                       if not c.get("secret"))).lower()
             hit = {"Website": q in web, "Username": q in usr, "ট্যাগ": q in tg, "নোট": q in nt,
                    "সব": q in web or q in usr or q in tg or q in nt}[mode]
             if not hit:
@@ -1303,42 +1381,212 @@ def page_vault():
 
 
 # ================================================================ পেজ: নতুন যোগ
-def page_add():
-    st.markdown('<div class="pb-greet">➕ নতুন পাসওয়ার্ড</div>', unsafe_allow_html=True)
-    cats = list(S.db["categories"].keys())
-    with st.container(border=True):
-        with st.form("add_form", clear_on_submit=True):
-            c1, c2 = st.columns(2)
-            title = c1.text_input("ওয়েবসাইট / অ্যাপের নাম *")
-            url = c2.text_input("ওয়েবসাইট লিংক")
-            username = c1.text_input("ইউজারনেম / ইমেইল")
-            pw = c2.text_input("পাসওয়ার্ড (ফাঁকা রাখলে অটো তৈরি হবে)", value=S.get("prefill_pw", ""), type="password")
-            cat = c1.selectbox("ক্যাটাগরি", cats, format_func=lambda c: f"{cat_icon(c)} {c}")
-            tags = c2.text_input("ট্যাগ (কমা দিয়ে আলাদা করুন)", placeholder="কাজ, জরুরি")
-            totp = c1.text_input("2FA সিক্রেট কী (ঐচ্ছিক)", type="password")
-            fav = c2.checkbox("⭐ ফেভারিটে রাখুন")
-            notes = st.text_area("নোট (ঐচ্ছিক)")
-            ok = st.form_submit_button("💾 সংরক্ষণ করুন")
-    if ok:
-        if not title.strip():
-            st.error("নাম দিতে হবে।")
-            return
-        auto = False
-        if not pw:
-            pw, auto = generate_password(16, True, True, True, True, True), True
-        ts = now()
-        S.db["entries"].append({
-            "id": uuid.uuid4().hex[:10], "title": title.strip(), "url": url.strip(), "username": username.strip(),
-            "password": pw, "category": cat, "notes": notes.strip(), "tags": parse_tags(tags),
-            "totp": totp.strip().replace(" ", ""), "favorite": fav, "created": ts, "updated": ts, "pw_changed": ts,
-            "last_accessed": None, "deleted_at": None, "history": [],
-        })
-        add_log("Created", title.strip())
+# ================================================================ পেজ: নতুন অ্যাকাউন্ট (সমৃদ্ধ ফর্ম)
+PLATFORMS = {
+    "Facebook": ("Social Media", "facebook.com"), "Instagram": ("Social Media", "instagram.com"),
+    "WhatsApp": ("Social Media", "web.whatsapp.com"), "Telegram": ("Social Media", "web.telegram.org"),
+    "TikTok": ("Social Media", "tiktok.com"), "YouTube": ("Social Media", "youtube.com"),
+    "X (Twitter)": ("Social Media", "x.com"), "LinkedIn": ("Social Media", "linkedin.com"),
+    "Snapchat": ("Social Media", "snapchat.com"), "Pinterest": ("Social Media", "pinterest.com"),
+    "Reddit": ("Social Media", "reddit.com"), "Discord": ("Social Media", "discord.com"),
+    "Messenger": ("Social Media", "messenger.com"),
+    "Gmail": ("Email", "mail.google.com"), "Outlook / Hotmail": ("Email", "outlook.com"),
+    "Yahoo Mail": ("Email", "mail.yahoo.com"), "Proton Mail": ("Email", "proton.me"), "iCloud Mail": ("Email", "icloud.com"),
+    "bKash": ("Banking", "bkash.com"), "Nagad": ("Banking", "nagad.com.bd"), "Rocket": ("Banking", ""),
+    "Upay": ("Banking", ""), "Dutch-Bangla Bank": ("Banking", "dutchbanglabank.com"),
+    "BRAC Bank": ("Banking", "bracbank.com"), "City Bank": ("Banking", "thecitybank.com"),
+    "Islami Bank": ("Banking", ""), "Sonali Bank": ("Banking", ""),
+    "PayPal": ("Banking", "paypal.com"), "Payoneer": ("Banking", "payoneer.com"), "Wise": ("Banking", "wise.com"),
+    "Binance": ("Banking", "binance.com"),
+    "Amazon": ("Shopping", "amazon.com"), "Daraz": ("Shopping", "daraz.com.bd"), "eBay": ("Shopping", "ebay.com"),
+    "AliExpress": ("Shopping", "aliexpress.com"), "Pathao": ("Shopping", "pathao.com"), "Foodpanda": ("Shopping", "foodpanda.com.bd"),
+    "Steam": ("Gaming", "store.steampowered.com"), "Epic Games": ("Gaming", "epicgames.com"),
+    "PlayStation": ("Gaming", "playstation.com"), "Xbox": ("Gaming", "xbox.com"), "Free Fire": ("Gaming", ""),
+    "PUBG / BGMI": ("Gaming", ""), "Roblox": ("Gaming", "roblox.com"), "Netflix": ("Personal", "netflix.com"),
+    "Spotify": ("Personal", "spotify.com"), "Google Account": ("Personal", "accounts.google.com"),
+    "Microsoft Account": ("Personal", "account.microsoft.com"), "Apple ID": ("Personal", "appleid.apple.com"),
+    "GitHub": ("Personal", "github.com"), "Dropbox": ("Personal", "dropbox.com"), "Zoom": ("Personal", "zoom.us"),
+    "Canva": ("Personal", "canva.com"), "ChatGPT": ("Personal", "chatgpt.com"), "Grameenphone": ("Personal", "grameenphone.com"),
+    "Robi": ("Personal", "robi.com.bd"), "Banglalink": ("Personal", "banglalink.net"),
+}
+PICK = "— প্ল্যাটফর্ম বেছে নিন —"
+OTHER = "✏️ অন্য (নিজে লিখুন)"
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def parse_date(s):
+    try:
+        return date.fromisoformat(s) if s else None
+    except ValueError:
+        return None
+
+
+def custom_to_text(lst):
+    return "\n".join(("🔒 " if c.get("secret") else "") + f'{c.get("label", "")}: {c.get("value", "")}' for c in lst)
+
+
+def parse_custom(text):
+    out = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        secret = line.startswith("🔒")
+        if secret:
+            line = line[1:].strip()
+        k, sep, v = line.partition(":")
+        if sep and k.strip():
+            out.append({"label": k.strip(), "value": v.strip(), "secret": secret})
+    return out
+
+
+def toggle_newcat():
+    S.show_newcat = not S.get("show_newcat", False)
+
+
+def add_cat_cb(n):
+    name = (S.get(f"nc_name_{n}") or "").strip()
+    icon = (S.get(f"nc_icon_{n}") or "📁").strip() or "📁"
+    if not name:
+        S[f"nc_msg_{n}"] = "ক্যাটাগরির নাম দিন।"
+    elif name in S.db["categories"]:
+        S[f"nc_msg_{n}"] = "এই নামে ক্যাটাগরি আগেই আছে।"
+    else:
+        S.db["categories"][name] = icon
         persist()
-        S.pop("prefill_pw", None)
-        st.success(f"✅ সংরক্ষিত হয়েছে! পাসওয়ার্ডের শক্তি: {strength(pw)[1]}" + (" (অটো-জেনারেটেড)" if auto else ""))
-        st.toast("🎉 নতুন পাসওয়ার্ড যোগ হয়েছে")
-        st.balloons()
+        S[f"ac_{n}"] = name
+        S[f"nc_name_{n}"] = ""
+        S[f"nc_msg_{n}"] = ""
+        S.show_newcat = False
+        st.toast(f"📁 ‘{name}’ ক্যাটাগরি যোগ হয়েছে")
+
+
+def cf_add(n):
+    S[f"cf_cnt_{n}"] = S.get(f"cf_cnt_{n}", 0) + 1
+
+
+def cf_del(n):
+    S[f"cf_cnt_{n}"] = max(S.get(f"cf_cnt_{n}", 0) - 1, 0)
+
+
+def gen_pw_cb(n):
+    S[f"apw_{n}"] = generate_password(16, True, True, True, True, True)
+    S[f"ashow_{n}"] = True
+
+
+def page_add():
+    ptitle("➕ নতুন অ্যাকাউন্ট", "প্ল্যাটফর্ম বেছে নিন বা নিজে লিখুন — শুধু নাম ও পাসওয়ার্ড বাধ্যতামূলক নয়, বাকি সব ঐচ্ছিক")
+    n = S.get("add_n", 0)
+    cats = list(S.db["categories"].keys())
+
+    # ---- ১. প্ল্যাটফর্ম
+    with st.container(border=True):
+        sec("🌐 অ্যাকাউন্ট / প্ল্যাটফর্ম")
+        names = sorted(PLATFORMS.keys(), key=str.lower)
+        p1, p2 = st.columns(2)
+        pick = p1.selectbox("অ্যাকাউন্ট / প্ল্যাটফর্মের নাম *", [PICK, *names, OTHER], key=f"ap_{n}")
+        if pick in PLATFORMS and S.get(f"ap_last_{n}") != pick:
+            cat0, url0 = PLATFORMS[pick]
+            if cat0 in S.db["categories"]:
+                S[f"ac_{n}"] = cat0
+            S[f"au_{n}"] = url0
+        S[f"ap_last_{n}"] = pick
+        if pick == OTHER:
+            title = p2.text_input("প্ল্যাটফর্মের নাম লিখুন *", key=f"at_{n}", placeholder="যেমন: অফিস পোর্টাল")
+        else:
+            title = "" if pick == PICK else pick
+            p2.caption("তালিকায় না থাকলে ‘অন্য (নিজে লিখুন)’ বেছে নিন। বেছে নিলে ক্যাটাগরি ও ওয়েবসাইট নিজে থেকে বসে যাবে।")
+
+    # ---- ২. ক্যাটাগরি + নতুন ক্যাটাগরি
+    with st.container(border=True):
+        sec("📁 ক্যাটাগরি")
+        k1, k2 = st.columns([4, 2])
+        cat = k1.selectbox("ক্যাটাগরি", cats, key=f"ac_{n}", format_func=lambda c: f"{cat_icon(c)} {c}")
+        k2.markdown("<div style='height:1.9rem'></div>", unsafe_allow_html=True)
+        k2.button("➕ নতুন ক্যাটাগরি", key=f"ncb_{n}", on_click=toggle_newcat)
+        if S.get("show_newcat"):
+            m1, m2, m3 = st.columns([3, 1, 2])
+            m1.text_input("নতুন ক্যাটাগরির নাম", key=f"nc_name_{n}", placeholder="যেমন: অফিস, শিক্ষা")
+            m2.text_input("আইকন", value="📁", key=f"nc_icon_{n}", max_chars=4)
+            m3.markdown("<div style='height:1.9rem'></div>", unsafe_allow_html=True)
+            m3.button("✅ ক্যাটাগরি যোগ", key=f"nc_ok_{n}", on_click=add_cat_cb, args=(n,))
+            if S.get(f"nc_msg_{n}"):
+                st.error(S[f"nc_msg_{n}"])
+
+    # ---- ৩. অ্যাকাউন্টের তথ্য
+    with st.container(border=True):
+        sec("👤 অ্যাকাউন্টের তথ্য")
+        d1, d2 = st.columns(2)
+        username = d1.text_input("ইউজারনেম / লগইন আইডি", key=f"an_{n}")
+        email = d2.text_input("ইমেইল / Gmail", key=f"ae_{n}", placeholder="name@gmail.com")
+        mobile = d1.text_input("মোবাইল নম্বর", key=f"am_{n}", placeholder="01XXXXXXXXX")
+        opened = d2.date_input("অ্যাকাউন্ট খোলার তারিখ", value=None, min_value=date(1990, 1, 1),
+                               max_value=datetime.now(TZ).date(), key=f"ad_{n}")
+        url = d1.text_input("ওয়েবসাইট লিংক", key=f"au_{n}")
+        tags = d2.text_input("ট্যাগ (কমা দিয়ে আলাদা করুন)", key=f"atg_{n}", placeholder="কাজ, জরুরি")
+
+    # ---- ৪. পাসওয়ার্ড
+    with st.container(border=True):
+        sec("🔑 পাসওয়ার্ড ও 2FA")
+        w1, w2 = st.columns([5, 1])
+        kw = {"value": S["prefill_pw"]} if S.get("prefill_pw") else {}
+        pw = w1.text_input("পাসওয়ার্ড (ফাঁকা রাখলে অটো তৈরি হবে)", key=f"apw_{n}", type="password", **kw)
+        w2.markdown("<div style='height:1.9rem'></div>", unsafe_allow_html=True)
+        w2.button("🎲", key=f"gen_{n}", on_click=gen_pw_cb, args=(n,), help="শক্তিশালী পাসওয়ার্ড তৈরি করুন")
+        show = st.checkbox("👁 পাসওয়ার্ড দেখান", key=f"ashow_{n}")
+        if pw:
+            score, label = strength(pw)
+            st.progress(score / 100, text=f"শক্তি: {label}")
+            if show:
+                st.code(pw, language=None)
+        totp = st.text_input("2FA সিক্রেট কী (ঐচ্ছিক)", type="password", key=f"atp_{n}")
+
+    # ---- ৫. কাস্টম তথ্য
+    customs = []
+    with st.container(border=True):
+        sec("🧩 অন্যান্য কাস্টম তথ্য")
+        st.caption("যেমন: রিকভারি ইমেইল, সিকিউরিটি প্রশ্ন, পিন, কাস্টমার আইডি। 🔒 দিলে তথ্যটি গোপন থাকবে।")
+        cnt = S.get(f"cf_cnt_{n}", 0)
+        for i in range(cnt):
+            r1, r2, r3 = st.columns([3, 4, 1])
+            lab = r1.text_input("নাম", key=f"cfl_{n}_{i}", placeholder="তথ্যের নাম", label_visibility="collapsed")
+            val = r2.text_input("মান", key=f"cfv_{n}_{i}", placeholder="মান", label_visibility="collapsed")
+            sc = r3.checkbox("🔒", key=f"cfs_{n}_{i}", help="গোপন তথ্য")
+            if lab.strip() and val.strip():
+                customs.append({"label": lab.strip(), "value": val.strip(), "secret": bool(sc)})
+        b1, b2 = st.columns(2)
+        b1.button("➕ আরও তথ্য যোগ করুন", key=f"cf_add_{n}", on_click=cf_add, args=(n,))
+        if cnt:
+            b2.button("➖ শেষটি সরান", key=f"cf_del_{n}", on_click=cf_del, args=(n,))
+
+    # ---- ৬. নোট ও সংরক্ষণ
+    with st.container(border=True):
+        notes = st.text_area("📝 নোট (ঐচ্ছিক)", key=f"ano_{n}", height=90)
+        fav = st.checkbox("⭐ ফেভারিটে রাখুন", key=f"afv_{n}")
+        if st.button("💾 অ্যাকাউন্ট সংরক্ষণ করুন", key=f"asave_{n}"):
+            if not title.strip():
+                st.error("অ্যাকাউন্ট / প্ল্যাটফর্মের নাম দিন।")
+            elif email.strip() and not EMAIL_RE.match(email.strip()):
+                st.error("ইমেইল ঠিকানাটি সঠিক নয়।")
+            else:
+                auto = not pw
+                if auto:
+                    pw = generate_password(16, True, True, True, True, True)
+                ts = now()
+                S.db["entries"].append({
+                    "id": uuid.uuid4().hex[:10], "title": title.strip(), "url": url.strip(), "username": username.strip(),
+                    "email": email.strip(), "mobile": mobile.strip(), "opened": opened.isoformat() if opened else "",
+                    "password": pw, "category": cat, "notes": notes.strip(), "tags": parse_tags(tags),
+                    "custom": customs, "totp": totp.strip().replace(" ", ""), "favorite": fav, "created": ts, "updated": ts,
+                    "pw_changed": ts, "last_accessed": None, "deleted_at": None, "history": [],
+                })
+                add_log("Created", title.strip())
+                persist()
+                S.pop("prefill_pw", None)
+                S.add_n = n + 1
+                st.toast("🎉 অ্যাকাউন্ট সংরক্ষিত" + (" (পাসওয়ার্ড অটো-জেনারেটেড)" if auto else ""))
+                st.balloons()
+                st.rerun()
 
 
 
@@ -2338,6 +2586,7 @@ def import_csv(text: str) -> int:
         S.db["entries"].append({
             "id": uuid.uuid4().hex[:10], "title": title, "url": row.get("url", ""),
             "username": row.get("username", ""), "password": pw, "category": cat,
+            "email": row.get("email", ""), "mobile": row.get("mobile", ""), "opened": row.get("opened", ""), "custom": [],
             "notes": row.get("notes", "") or row.get("note", ""), "tags": parse_tags(row.get("tags", "")),
             "totp": "", "favorite": False, "created": ts, "updated": ts, "pw_changed": ts,
             "last_accessed": None, "deleted_at": None, "history": [],
@@ -2352,7 +2601,9 @@ def import_csv(text: str) -> int:
 def page_settings():
     st.markdown('<div class="pb-greet">⚙️ সেটিংস</div>', unsafe_allow_html=True)
     stg = S.db["settings"]
-    t0, t1, t2, t3, t4 = st.tabs(["🎨 থিম ও UI", "🛡 নিরাপত্তা", "📁 ক্যাটাগরি", "🔑 মাস্টার পাসওয়ার্ড", "💾 ডেটা"])
+    t0, t1, t2, t3, t4, t5 = st.tabs(["🎨 থিম ও UI", "🛡 নিরাপত্তা", "📁 ক্যাটাগরি", "🔑 মাস্টার পাসওয়ার্ড", "💾 ডেটা", "☁️ Google Sheet"])
+    with t5:
+        settings_sheet_tab()
 
     with t0:
         names = list(THEMES.keys())
@@ -2462,11 +2713,12 @@ def page_settings():
         if st.checkbox("আমি বুঝেছি, CSV ফাইল এনক্রিপ্টেড নয় — সবাই পড়তে পারবে", key="csv_ok"):
             buf = io.StringIO()
             w = csv.writer(buf)
-            w.writerow(["title", "url", "username", "password", "category", "notes", "tags"])
+            w.writerow(["title", "url", "username", "password", "category", "notes", "tags", "email", "mobile", "opened"])
             for e in S.db["entries"]:
                 if not e.get("deleted_at"):
                     w.writerow([e["title"], e.get("url", ""), e.get("username", ""), e["password"], e["category"],
-                                e.get("notes", ""), ", ".join(e.get("tags", []))])
+                                e.get("notes", ""), ", ".join(e.get("tags", [])), e.get("email", ""),
+                                e.get("mobile", ""), e.get("opened", "")])
             st.download_button("⬇️ CSV ডাউনলোড", buf.getvalue().encode("utf-8-sig"), file_name="passwords.csv",
                                mime="text/csv", key="csv_dl")
         st.divider()
@@ -2480,6 +2732,447 @@ def page_settings():
             else:
                 st.error("DELETE লিখে নিশ্চিত করুন।")
 
+
+
+# ================================================================ Google Sheet অটো-সিঙ্ক (Apps Script ওয়েব অ্যাপ)
+APPS_SCRIPT = """// পাসওয়ার্ড বুক — Google Sheet ব্যাকআপ রিসিভার
+const TOKEN = "__TOKEN__";
+
+function doPost(e) {
+  var out = function (o) {
+    return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
+  };
+  try {
+    var req = JSON.parse(e.postData.contents);
+    if (req.token !== TOKEN) return out({ ok: false, error: "টোকেন মেলেনি" });
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var act = req.action;
+
+    if (act === "ping") return out({ ok: true });
+
+    if (act === "save") {
+      var sh = ss.getSheetByName("Vault_Encrypted") || ss.insertSheet("Vault_Encrypted");
+      sh.clearContents();
+      var rows = req.chunks.map(function (c) { return [c]; });
+      if (rows.length) {
+        var rg = sh.getRange(1, 1, rows.length, 1);
+        rg.setNumberFormat("@");
+        rg.setValues(rows);
+      }
+      sh.getRange(1, 3).setValue("সর্বশেষ সংরক্ষণ: " + req.time);
+      sh.getRange(2, 3).setValue("এটি এনক্রিপ্টেড ব্যাকআপ — এডিট বা মুছবেন না");
+      return out({ ok: true, count: rows.length });
+    }
+
+    if (act === "info" || act === "load") {
+      var s2 = ss.getSheetByName("Vault_Encrypted");
+      if (!s2 || s2.getLastRow() === 0) return out({ ok: true, count: 0, data: [] });
+      var n = s2.getLastRow();
+      var t = String(s2.getRange(1, 3).getValue());
+      if (act === "info") return out({ ok: true, count: n, time: t });
+      var vals = s2.getRange(1, 1, n, 1).getValues().map(function (r) { return String(r[0]); });
+      return out({ ok: true, count: n, data: vals, time: t });
+    }
+
+    if (act === "overview") {
+      var s3 = ss.getSheetByName("Accounts") || ss.insertSheet("Accounts");
+      s3.clearContents();
+      var rw = req.rows;
+      if (rw.length) {
+        var r3 = s3.getRange(1, 1, rw.length, rw[0].length);
+        r3.setNumberFormat("@");
+        r3.setValues(rw);
+        s3.getRange(1, 1, 1, rw[0].length).setFontWeight("bold");
+        s3.setFrozenRows(1);
+      }
+      return out({ ok: true, rows: rw.length });
+    }
+
+    return out({ ok: false, error: "অজানা action" });
+  } catch (err) {
+    return out({ ok: false, error: String(err) });
+  }
+}
+"""
+
+
+def parse_ts(s):
+    if not s:
+        return None
+    s = str(s).replace("সর্বশেষ সংরক্ষণ:", "").strip()
+    try:
+        d = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def blob_ts(text):
+    try:
+        return parse_ts(json.loads(text).get("ts"))
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def decrypt_with_key(text, key):
+    """মাস্টার পাসওয়ার্ড ছাড়াই (সেশনের কী দিয়ে) ডিক্রিপ্ট; ব্যর্থ হলে None"""
+    try:
+        obj = json.loads(text)
+        pt = AESGCM(key).decrypt(b64d(obj["nonce"]), b64d(obj["data"]), AAD)
+        return json.loads(pt.decode("utf-8")), b64d(obj["salt"])
+    except (InvalidTag, ValueError, KeyError, TypeError):
+        return None
+
+
+def local_ts():
+    if not VAULT_FILE.exists():
+        return None
+    try:
+        t = blob_ts(VAULT_FILE.read_text(encoding="utf-8"))
+        return t or datetime.fromtimestamp(VAULT_FILE.stat().st_mtime, timezone.utc)
+    except OSError:
+        return None
+
+
+def pull_remote(force=False):
+    """শীটের ব্যাকআপ লোকালের চেয়ে নতুন (বা লোকাল নেই) হলে vault.dat বদলে দেয় → (বদলেছে?, ত্রুটি)"""
+    cfg = sheet_cfg()
+    if not cfg:
+        return False, None
+    info = remote_info_cached(force=force)
+    if not info:
+        return False, None
+    if not info.get("ok"):
+        return False, info.get("error")
+    if info.get("count", 0) == 0:
+        return False, None
+    r_ts, l_ts = parse_ts(info.get("time")), local_ts()
+    if l_ts is not None and r_ts is not None and r_ts <= l_ts:
+        return False, None
+    blob = remote_blob()
+    if not blob.strip():
+        return False, None
+    json.loads(blob)
+    VAULT_FILE.write_text(blob, encoding="utf-8")
+    S.pop("ri_cache", None)
+    return True, None
+
+
+def sync_session():
+    """প্রতিবার চালানোর সময়: (১) একই সার্ভারে অন্য ডিভাইস বদলালে (২) শীটে নতুন ডেটা থাকলে — লোড করে নেয়"""
+    try:
+        text = VAULT_FILE.read_text(encoding="utf-8") if VAULT_FILE.exists() else None
+    except OSError:
+        text = None
+    if text:
+        ts = blob_ts(text)
+        if ts and (S.get("db_ts") is None or ts > S.db_ts):
+            res = decrypt_with_key(text, S.key)
+            if res:
+                S.db, S.salt, S.db_ts = migrate(res[0]), res[1], ts
+                S.revealed = set()
+                st.toast("🔄 অন্য ডিভাইসের নতুন ডেটা লোড হয়েছে")
+            else:
+                lock()
+                st.warning("ভল্ট অন্য ডিভাইসে বদলানো হয়েছে (মাস্টার পাসওয়ার্ড পরিবর্তন হতে পারে) — আবার লগইন করুন।")
+                return
+    cfg = sheet_cfg()
+    if cfg and time.time() - S.get("last_remote_check", 0) > 60 and not get_sync().running:
+        S.last_remote_check = time.time()
+        try:
+            changed, _ = pull_remote(force=True)
+        except Exception:  # noqa: BLE001
+            changed = False
+        if changed:
+            st.rerun()
+
+
+def manual_pull():
+    try:
+        changed, err = pull_remote(force=True)
+        S.pull_msg = "✅ নতুন ডেটা পাওয়া গেছে" if changed else (f"⚠️ {err}" if err else "✔️ আপনার ডেটাই সর্বশেষ")
+    except Exception as ex:  # noqa: BLE001
+        S.pull_msg = f"⚠️ ব্যর্থ: {ex}"
+
+
+CHUNK = 40000
+
+
+def gs_post(url: str, payload: dict, timeout: int = 40) -> dict:
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
+                                 headers={"Content-Type": "text/plain;charset=utf-8"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read().decode("utf-8", "ignore")
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise RuntimeError("Apps Script থেকে সঠিক উত্তর আসেনি — Web app টি ‘Anyone’ অ্যাক্সেস দিয়ে ডিপ্লয় করা আছে কি দেখুন")
+
+
+def do_push(url, token, blob, overview):
+    chunks = [blob[i:i + CHUNK] for i in range(0, len(blob), CHUNK)] or [""]
+    r = gs_post(url, {"token": token, "action": "save",
+                     "time": (blob_ts(blob) or datetime.now(timezone.utc)).isoformat(), "chunks": chunks})
+    if not r.get("ok"):
+        raise RuntimeError(r.get("error", "অজানা ত্রুটি"))
+    if overview is not None:
+        r2 = gs_post(url, {"token": token, "action": "overview", "rows": overview})
+        if not r2.get("ok"):
+            raise RuntimeError(r2.get("error", "অজানা ত্রুটি"))
+
+
+class SyncManager:
+    """ব্যাকগ্রাউন্ডে ডিবাউন্স করে শীটে পাঠায় — অ্যাপ আটকায় না"""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pending = None
+        self.running = False
+        self.last_ok = None
+        self.last_error = None
+        self.pushes = 0
+
+    def submit(self, url, token, blob, overview):
+        with self.lock:
+            self.pending = (url, token, blob, overview)
+            if self.running:
+                return
+            self.running = True
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            time.sleep(2.5)
+            with self.lock:
+                job, self.pending = self.pending, None
+                if job is None:
+                    self.running = False
+                    return
+            try:
+                do_push(*job)
+                self.last_ok, self.last_error = now(), None
+                self.pushes += 1
+            except Exception as ex:  # noqa: BLE001
+                self.last_error = f"{type(ex).__name__}: {ex}"
+
+
+@st.cache_resource
+def get_sync():
+    return SyncManager()
+
+
+def sheet_cfg():
+    try:
+        sec_ = st.secrets.get("gsheet", None)
+        if sec_ and sec_.get("url"):
+            return {"url": str(sec_["url"]), "token": str(sec_.get("token", "")), "src": "secrets"}
+    except Exception:  # noqa: BLE001
+        pass
+    if S.db and S.db["settings"].get("gs_url"):
+        stg = S.db["settings"]
+        return {"url": stg["gs_url"], "token": stg.get("gs_token", ""), "src": "vault"}
+    if S.get("gs_manual"):
+        return {**S.gs_manual, "src": "manual"}
+    return None
+
+
+def overview_rows():
+    stg = S.db["settings"]
+    plain = bool(stg.get("gs_plain"))
+    head = ["অ্যাকাউন্ট/প্ল্যাটফর্ম", "ক্যাটাগরি", "ইউজারনেম", "ইমেইল", "মোবাইল", "ওয়েবসাইট", "খোলার তারিখ", "ট্যাগ",
+            "ফেভারিট", "তৈরি", "আপডেট", "কাস্টম তথ্য"] + (["পাসওয়ার্ড"] if plain else [])
+    rows = [head]
+    for e in S.db["entries"]:
+        if e.get("deleted_at"):
+            continue
+        cust = "; ".join(f'{c.get("label", "")}: {c.get("value", "")}' for c in e.get("custom", []) if plain or not c.get("secret"))
+        row = [e["title"], e["category"], e.get("username", ""), e.get("email", ""), e.get("mobile", ""), e.get("url", ""),
+               e.get("opened", ""), ", ".join(e.get("tags", [])), "হ্যাঁ" if e.get("favorite") else "", fmt(e["created"]),
+               fmt(e["updated"]), cust]
+        if plain:
+            row.append(e["password"])
+        rows.append(row)
+    return rows
+
+
+def queue_sync():
+    if not S.db or not S.db["settings"].get("gs_auto", True):
+        return
+    cfg = sheet_cfg()
+    if not cfg:
+        return
+    blob = VAULT_FILE.read_text(encoding="utf-8")
+    ov = overview_rows() if S.db["settings"].get("gs_overview") else None
+    get_sync().submit(cfg["url"], cfg["token"], blob, ov)
+
+
+def remote_info_cached(force=False):
+    cfg = sheet_cfg()
+    if not cfg:
+        return None
+    c = S.get("ri_cache")
+    if c and not force and time.time() - c[0] < 45:
+        return c[1]
+    try:
+        r = gs_post(cfg["url"], {"token": cfg["token"], "action": "info"}, timeout=20)
+    except Exception as ex:  # noqa: BLE001
+        r = {"ok": False, "error": str(ex)}
+    S.ri_cache = (time.time(), r)
+    return r
+
+
+def remote_blob():
+    cfg = sheet_cfg()
+    r = gs_post(cfg["url"], {"token": cfg["token"], "action": "load"})
+    if not r.get("ok"):
+        raise RuntimeError(r.get("error", "অজানা ত্রুটি"))
+    return "".join(r.get("data", []))
+
+
+def restore_vault_file_from_sheet():
+    """শীট থেকে এনক্রিপ্টেড ব্লব এনে লোকাল vault.dat বানায়; (সফল?, বার্তা)"""
+    try:
+        blob = remote_blob()
+        if not blob.strip():
+            return False, "শীটে কোনো ব্যাকআপ পাওয়া যায়নি।"
+        json.loads(blob)
+        VAULT_FILE.write_text(blob, encoding="utf-8")
+        return True, "✅ শীট থেকে ভল্ট ফিরিয়ে আনা হয়েছে। এখন মাস্টার পাসওয়ার্ড দিয়ে আনলক করুন।"
+    except Exception as ex:  # noqa: BLE001
+        return False, f"রিস্টোর ব্যর্থ: {ex}"
+
+
+def sheet_restore_panel(prefix: str):
+    """লগইন পেজের জন্য ‘Google Sheet থেকে রিস্টোর’ প্যানেল"""
+    cfg = sheet_cfg()
+    if not cfg:
+        st.caption("আগে শীটের Web app URL ও টোকেন দিন (সেটআপ গাইড: সেটিংস → ☁️ Google Sheet)।")
+        u = st.text_input("Web app URL", key=f"gsu_{prefix}")
+        t = st.text_input("টোকেন", type="password", key=f"gst_{prefix}")
+        if st.button("সংযোগ করুন", key=f"gsc_{prefix}"):
+            if u.strip().startswith("https://"):
+                S.gs_manual = {"url": u.strip(), "token": t.strip()}
+                S.pop("ri_cache", None)
+                st.rerun()
+            else:
+                st.error("সঠিক URL দিন (https:// দিয়ে শুরু)।")
+        return
+    info = remote_info_cached()
+    if info and info.get("ok"):
+        if info.get("count", 0) > 0:
+            st.success(f"☁️ শীটে ব্যাকআপ আছে • সর্বশেষ: {info.get('time', '—')}")
+        else:
+            st.info("শীটে এখনো কোনো ব্যাকআপ নেই।")
+    elif info:
+        st.error(f"শীটে সংযোগ হয়নি: {info.get('error')}")
+    ok_replace = True
+    if VAULT_FILE.exists():
+        ok_replace = st.checkbox("বর্তমান লোকাল ভল্টের জায়গায় শীটের ব্যাকআপ বসাতে চাই", key=f"gsok_{prefix}")
+    if st.button("☁️ শীট থেকে রিস্টোর করুন", key=f"gsr_{prefix}"):
+        if not ok_replace:
+            st.warning("আগে উপরের টিকচিহ্ন দিন।")
+        else:
+            good, msg = restore_vault_file_from_sheet()
+            (st.success if good else st.error)(msg)
+            if good:
+                S.pop("ri_cache", None)
+                st.rerun()
+
+
+def settings_sheet_tab():
+    stg = S.db["settings"]
+    cfg = sheet_cfg()
+    st.markdown("### ☁️ Google Sheet অটো-ব্যাকআপ")
+    st.caption("অ্যাকাউন্ট: kishor3das@gmail.com")
+    st.info("প্রতিটি পরিবর্তনের কয়েক সেকেন্ড পর **এনক্রিপ্টেড** ভল্ট আপনার Google Sheet-এ অটো সেভ হয়। শীটে যা থাকে তা মাস্টার পাসওয়ার্ড ছাড়া পড়া যায় না। "
+            "Streamlit রিস্টার্ট হয়ে ফাইল মুছে গেলেও শীট থেকে ফেরত আনা যাবে। **পিসি, মোবাইল — যেকোনো ডিভাইসে লগইন করলেই সর্বশেষ ডেটা শীট থেকে নিজে থেকে নেমে আসবে**, আর লগইন থাকা অবস্থায় প্রায় প্রতি মিনিটে নতুন পরিবর্তন চেক হবে (সাইডবারে ‘🔄 শীট থেকে আপডেট নিন’ বাটনও আছে)।")
+
+    m = get_sync()
+    if cfg:
+        st.success(f"🔗 সংযুক্ত ({'Secrets' if cfg['src'] == 'secrets' else 'ভল্ট সেটিংস' if cfg['src'] == 'vault' else 'সাময়িক'})")
+        if m.last_ok:
+            st.markdown(f'<span class="pb-chip ok">সর্বশেষ সফল সিঙ্ক: {fmt(m.last_ok)}</span><span class="pb-chip">মোট {m.pushes} বার</span>',
+                        unsafe_allow_html=True)
+        if m.last_error:
+            st.error(f"সর্বশেষ ত্রুটি: {m.last_error}")
+    else:
+        st.warning("এখনো সংযুক্ত নয়। নিচের গাইড অনুসরণ করে URL ও টোকেন দিন।")
+
+    if not cfg or cfg["src"] != "secrets":
+        u = st.text_input("Web app URL", stg.get("gs_url", ""), key="gs_url_in", placeholder="https://script.google.com/macros/s/.../exec")
+        t = st.text_input("গোপন টোকেন", stg.get("gs_token", ""), type="password", key="gs_token_in")
+        c1, c2 = st.columns(2)
+
+        def gen_token():
+            S.gs_token_in = secrets.token_urlsafe(24)
+
+        c1.button("🎲 নতুন টোকেন তৈরি", on_click=gen_token, key="gs_gen")
+        if c2.button("💾 URL ও টোকেন সংরক্ষণ", key="gs_save"):
+            stg["gs_url"], stg["gs_token"] = u.strip(), t.strip()
+            persist()
+            st.success("সংরক্ষিত হয়েছে।")
+            st.rerun()
+
+    new_auto = st.toggle("🔄 প্রতিটি পরিবর্তনে অটো সিঙ্ক", stg.get("gs_auto", True), key="gs_auto_tg")
+    st.markdown("**📋 পাঠযোগ্য তালিকা (ঐচ্ছিক)**")
+    ov = st.toggle("শীটে ‘Accounts’ ট্যাবে পাঠযোগ্য তালিকাও লিখুন (পাসওয়ার্ড ছাড়া: নাম, ইমেইল, মোবাইল, তারিখ ইত্যাদি)",
+                   stg.get("gs_overview", False), key="gs_ov_tg")
+    pl = False
+    if ov:
+        pl = st.checkbox("⚠️ পাসওয়ার্ডসহ লিখুন (ঝুঁকিপূর্ণ — শীটে পাসওয়ার্ড সাধারণ টেক্সটে থাকবে)", stg.get("gs_plain", False), key="gs_pl_tg")
+        if pl:
+            st.error("সতর্কতা: শীটে যার অ্যাক্সেস আছে সে সব পাসওয়ার্ড পড়তে পারবে। শীট প্রাইভেট রাখুন, কাউকে শেয়ার করবেন না। না লাগলে এটি বন্ধ রাখুন।")
+    if (new_auto, ov, pl) != (stg.get("gs_auto", True), stg.get("gs_overview", False), stg.get("gs_plain", False)):
+        stg["gs_auto"], stg["gs_overview"], stg["gs_plain"] = new_auto, ov, pl
+        persist()
+
+    if cfg:
+        b1, b2, b3 = st.columns(3)
+        if b1.button("🔌 সংযোগ পরীক্ষা", key="gs_ping"):
+            try:
+                r = gs_post(cfg["url"], {"token": cfg["token"], "action": "ping"}, timeout=25)
+                (st.success if r.get("ok") else st.error)("✅ সংযোগ ঠিক আছে!" if r.get("ok") else f"ব্যর্থ: {r.get('error')}")
+            except Exception as ex:  # noqa: BLE001
+                st.error(f"সংযোগ হয়নি: {ex}")
+        if b2.button("☁️ এখনই সিঙ্ক করুন", key="gs_now"):
+            try:
+                with st.spinner("পাঠানো হচ্ছে…"):
+                    do_push(cfg["url"], cfg["token"], VAULT_FILE.read_text(encoding="utf-8"),
+                            overview_rows() if stg.get("gs_overview") else None)
+                m.last_ok, m.last_error = now(), None
+                st.success("✅ শীটে সেভ হয়েছে।")
+            except Exception as ex:  # noqa: BLE001
+                st.error(f"ব্যর্থ: {ex}")
+        with st.expander("⬇️ শীট থেকে ভল্ট ফিরিয়ে আনুন (বর্তমান ডেটা বদলে যাবে)"):
+            rp = st.text_input("ব্যাকআপের মাস্টার পাসওয়ার্ড", type="password", key="gs_rest_pw")
+            if st.button("♻️ রিস্টোর", key="gs_rest_btn"):
+                try:
+                    res = decrypt_db(remote_blob(), rp)
+                except Exception as ex:  # noqa: BLE001
+                    res = None
+                    st.error(f"শীট পড়া যায়নি: {ex}")
+                if res:
+                    S.db, S.key, S.salt = migrate(res[0]), res[1], res[2]
+                    persist()
+                    st.success("রিস্টোর সম্পন্ন।")
+                    st.rerun()
+                elif res is None and rp:
+                    st.error("পাসওয়ার্ড ভুল বা ব্যাকআপ নষ্ট।")
+
+    with st.expander("📖 সেটআপ গাইড (একবারের কাজ, ~৫ মিনিট)", expanded=not cfg):
+        tok = S.get("gs_token_in") or stg.get("gs_token") or "এখানে-আপনার-গোপন-টোকেন"
+        st.markdown(
+            "1. **kishor3das@gmail.com** দিয়ে লগইন করে [sheets.new](https://sheets.new) এ নতুন ফাঁকা শীট খুলুন (নাম দিন: *Password Book Backup*)।\n"
+            "2. উপরের মেনু **Extensions → Apps Script** চাপুন।\n"
+            "3. সেখানের সব কোড মুছে **নিচের কোড পেস্ট** করুন, তারপর 💾 Save চাপুন। (কোডে টোকেন বসানো আছে — উপরে ‘🎲 নতুন টোকেন তৈরি’ চেপে নিজের টোকেন নিতে পারেন।)\n"
+            "4. ডান দিকের উপরে **Deploy → New deployment** → ⚙️ থেকে **Web app** বেছে নিন → *Execute as:* **Me** → *Who has access:* **Anyone** → **Deploy**।\n"
+            "5. অনুমতি চাইলে **Authorize access** → আপনার Gmail → *Advanced* → *Go to … (unsafe)* → **Allow**।\n"
+            "6. যে **Web app URL** (…/exec) পাবেন সেটি কপি করে এই পেজের ঘরে বসান, একই টোকেনসহ **সংরক্ষণ** চাপুন, তারপর **সংযোগ পরীক্ষা** চাপুন।\n"
+            "7. **গুরুত্বপূর্ণ:** Streamlit Cloud-এর *App settings → Secrets* এও নিচের টেক্সট বসান। নইলে অ্যাপ রিস্টার্ট হলে ভল্ট ফাইল ও URL দুটোই হারাতে পারেন।")
+        st.code(APPS_SCRIPT.replace("__TOKEN__", tok), language="javascript")
+        st.markdown("**Streamlit Secrets-এ বসানোর টেক্সট:**")
+        st.code(f'[gsheet]\nurl = "{(cfg or {}).get("url") or stg.get("gs_url") or "আপনার-Web-app-URL"}"\ntoken = "{tok}"', language="toml")
+        st.caption("কোড বদলালে Deploy → Manage deployments → ✏️ → New version দিয়ে আবার ডিপ্লয় করতে হয়। শীট ও ট্যাব ইচ্ছামতো ডিলিট করবেন না।")
 
 
 # ================================================================ মেইন
@@ -2529,6 +3222,9 @@ def main():
         else:
             S.last_active = time.time()
 
+    if S.unlocked and S.db is not None:
+        sync_session()
+
     inject_css()
 
     if not S.unlocked:
@@ -2551,9 +3247,18 @@ def main():
             st.download_button("⬇️ দ্রুত ব্যাকআপ", VAULT_FILE.read_bytes(), file_name="vault.dat",
                                mime="application/octet-stream", on_click=mark_backup, key="dl_backup_side")
         st.button("🔒 এখনই লক করুন", on_click=lock, key="lock_btn")
+        if sheet_cfg():
+            st.button("🔄 শীট থেকে আপডেট নিন", on_click=manual_pull, key="pull_btn")
+            _m = get_sync()
+            st.caption("☁️ ক্লাউড সিঙ্ক চালু" + (f" • সর্বশেষ: {fmt(_m.last_ok)}" if _m.last_ok else "")
+                       + (" • ⚠️ ত্রুটি" if _m.last_error else ""))
+        else:
+            st.caption("⚠️ ক্লাউড সিঙ্ক বন্ধ — সেটিংস → ☁️ Google Sheet")
         active = sum(1 for e in S.db["entries"] if not e.get("deleted_at"))
         st.caption(f"🛡 AES-256-GCM • {active} টি পাসওয়ার্ড • অটো-লক {S.db['settings']['autolock_min']} মি.")
 
+    if S.get("pull_msg"):
+        st.toast(S.pop("pull_msg"))
     mobile_nav(page)
     PAGE_FUNCS[PAGES.index(page)]()
 
